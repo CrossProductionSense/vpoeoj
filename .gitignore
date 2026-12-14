@@ -1,0 +1,23 @@
+# Binary
+mkt
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Go
+vendor/
+cover.out
+
+# Claude Code session state
+.claude/
+
+# GoReleaser output
+dist/

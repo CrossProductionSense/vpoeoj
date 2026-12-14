@@ -1,0 +1,110 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+package yahoo
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/stxkxs/mkt/internal/provider/calendar"
+)
+
+// QuoteSummaryURL is the v10 quoteSummary endpoint base; exported so
+// tests can swap in an httptest server.
+var QuoteSummaryURL = "https://query2.finance.yahoo.com/v10/finance/quoteSummary"
+
+type quoteSummaryResp struct {
+	QuoteSummary struct {
+		Result []struct {
+			CalendarEvents struct {
+				Earnings struct {
+					EarningsDate []rawTimestamp `json:"earningsDate"`
+				} `json:"earnings"`
+			} `json:"calendarEvents"`
+		} `json:"result"`
+	} `json:"quoteSummary"`
+}
+
+type rawTimestamp struct {
+	Raw int64  `json:"raw"`
+	Fmt string `json:"fmt"`
+}
+
+// FetchEarnings returns upcoming earnings dates for the given tickers
+// as calendar.Events. Looks up Yahoo's v10 quoteSummary calendarEvents
+// module concurrently per ticker. Failures on individual tickers are
+// skipped silently (logged via stderr would be too noisy for many
+// symbols). EarningsAdapter presents it as a calendar.EarningsSource.
+func (p *Provider) FetchEarnings(ctx context.Context, tickers []string) ([]calendar.Event, error) {
+	if len(tickers) == 0 {
+		return nil, nil
+	}
+	// Best-effort session init; failure is non-fatal — some endpoints
+	// work without a crumb.
+	_ = p.initSession(ctx)
+
+	var mu sync.Mutex
+	var out []calendar.Event
+	var wg sync.WaitGroup
+	for _, t := range tickers {
+		wg.Add(1)
+		go func(ticker string) {
+			defer wg.Done()
+			evs := p.fetchEarningsOne(ctx, ticker)
+			if len(evs) == 0 {
+				return
+			}
+			mu.Lock()
+			out = append(out, evs...)
+			mu.Unlock()
+		}(t)
+	}
+	wg.Wait()
+	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
+	return out, nil
+}
+
+func (p *Provider) fetchEarningsOne(ctx context.Context, ticker string) []calendar.Event {
+	endpoint := fmt.Sprintf("%s/%s?modules=calendarEvents", QuoteSummaryURL, url.PathEscape(ticker))
+	endpoint += p.crumbParam("&")
+	var raw quoteSummaryResp
+	if err := p.getJSON(ctx, endpoint, yahooJSONHeaders, &raw); err != nil {
+		p.resetCrumbOnAuthError(err)
+		return nil
+	}
+	if len(raw.QuoteSummary.Result) == 0 {
+		return nil
+	}
+	dates := raw.QuoteSummary.Result[0].CalendarEvents.Earnings.EarningsDate
+	if len(dates) == 0 {
+		return nil
+	}
+	var out []calendar.Event
+	for _, d := range dates {
+		if d.Raw == 0 {
+			continue
+		}
+		out = append(out, calendar.Event{
+			Time:       time.Unix(d.Raw, 0).UTC(),
+			Title:      ticker + " earnings",
+			Type:       calendar.Earnings,
+			Importance: 2,
+			Symbol:     ticker,
+		})
+	}
+	return out
+}
+
+// EarningsAdapter wraps a Provider as a calendar.EarningsSource so it
+// can be plugged into the calendar UI without leaking yahoo types.
+type EarningsAdapter struct {
+	P *Provider
+}
+
+// Fetch implements calendar.EarningsSource.
+func (a EarningsAdapter) Fetch(ctx context.Context, tickers []string) ([]calendar.Event, error) {
+	return a.P.FetchEarnings(ctx, tickers)
+}
